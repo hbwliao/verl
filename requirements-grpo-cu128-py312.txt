@@ -18,7 +18,7 @@ nvidia-nccl-cu12==2.27.3
 numpy==2.2.0
 omegaconf==2.3.0
 pandas==3.0.1
-peft==0.18.1
+peft==0.20.0
 pyarrow==23.0.1
 pybind11
 pylatexenc
