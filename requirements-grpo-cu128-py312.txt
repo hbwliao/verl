@@ -2,7 +2,7 @@
 # PyTorch and FlashAttention are installed separately because they require the
 # CUDA 12.8 PyTorch wheel index and the repository-local binary wheel.
 accelerate==1.13.0
-aiohttp==3.13.3
+aiohttp==3.14.3
 codetiming
 cupy-cuda12x==14.0.1
 datasets==4.7.0
