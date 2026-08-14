@@ -15,7 +15,7 @@ nvidia-nccl-cu12==2.27.3
 # CuPy 14 requires NumPy >=2.0.  Install the repository itself with
 # `pip install -e . --no-deps` so its stale numpy<2 metadata does not override
 # this known-good GRPO runtime combination.
-numpy==2.2.0
+numpy==2.2.6
 omegaconf==2.3.0
 pandas==3.0.1
 peft==0.18.1
