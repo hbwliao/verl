@@ -1,0 +1,167 @@
+下面是 GRPO 使用 llm_reward 时，一次和外部大模型 compass-max 交互时发送给大模型的输入示例。
+
+当前代码位置：
+/home/work/mahaibo_data/git_project/verl/verl/verl/utils/reward_score/mt_bpo_llm_reward.py
+
+实际调用入口：
+compute_llm_reward_batch(...)
+
+实际请求接口：
+POST https://compass.llm.shopee.io/compass-api/v1/chat/completions
+
+注意：这里不包含 Authorization token，只展示给大模型的 payload 内容。
+
+```json
+{
+  "model": "compass-max",
+  "max_completion_tokens": 256,
+  "temperature": 0.0,
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a strict but fair multilingual translation evaluator. You only output valid JSON."
+    },
+    {
+      "role": "user",
+      "content": "Evaluate multiple candidate translations for the same machine translation task.\nSource language: Vietnamese\nTarget language: Chinese (Simplified)\nSource text:\n```chân thành cảm ơn quí khách!```\n\nExamples for this source text:\nPositive example / correct reference translation:\n```真诚感谢您，尊敬的顾客！```\nUse this as a high-quality reference for adequacy, terminology, and target-language style.\n\nNegative example / known bad translation:\n```非常感谢您一直以来对我们产品的信任和支持！如果您有任何疑问或需要进一步的帮助，请随时联系我们。```\nUse this as a low-quality contrastive example. Similar candidates should receive a low score.\n\nCandidate translations are provided as JSON:\n[\n  {\n    \"index\": 0,\n    \"candidate_translation\": \"真诚感谢您，尊敬的顾客！\"\n  },\n  {\n    \"index\": 1,\n    \"candidate_translation\": \"非常感谢您，亲爱的顾客！\"\n  },\n  {\n    \"index\": 2,\n    \"candidate_translation\": \"我们衷心感谢您（我们的尊贵客户）一直以来对我们产品的信任和支持！如果您有任何疑问或需要进一步的帮助，请随时联系我们。再次感谢您的惠顾！\"\n  },\n  {\n    \"index\": 3,\n    \"candidate_translation\": \"chân thành cảm ơn quí khách!\"\n  },\n  {\n    \"index\": 4,\n    \"candidate_translation\": \"诚挚感谢贵客！\"\n  },\n  {\n    \"index\": 5,\n    \"candidate_translation\": \"谢谢\"\n  },\n  {\n    \"index\": 6,\n    \"candidate_translation\": \"Sincerely thank you, dear customer!\"\n  },\n  {\n    \"index\": 7,\n    \"candidate_translation\": \"\"\n  }\n]\n\nHard rules, apply independently to each candidate before the scoring rubric:\n- If a candidate is mainly not written in the target language, set overall_score to 1.\n- If a candidate copies the source text when source and target languages are different, set overall_score to 1.\n- If a candidate is empty, mostly untranslated, or hallucinated unrelated content, set overall_score to 1.\n- Do not give a high score only because the candidate is fluent in the wrong language.\n\nScoring rubric after hard rules:\n4 = excellent translation: accurate meaning, fluent, correct target language, no important omissions/additions.\n3 = usable translation: mostly correct, minor fluency or wording issues.\n2 = flawed translation: understandable but has important semantic, omission/addition, fluency, or terminology errors.\n1 = bad translation: wrong target language, untranslated, empty, hallucinated, or meaning is mostly wrong.\n\nReturn JSON only, no markdown. Required schema:\n{\"scores\": [{\"index\": 0, \"overall_score\": 1|2|3|4, \"target_language_correct\": true|false, \"reason\": \"short reason\"}]}\nThe scores array must contain exactly one item for every candidate index."
+    }
+  ]
+}
+```
+
+期望大模型返回格式示例：
+
+```json
+{
+  "scores": [
+    {"index": 0, "overall_score": 4, "target_language_correct": true, "reason": "Accurate, concise, and fluent."},
+    {"index": 1, "overall_score": 3, "target_language_correct": true, "reason": "Mostly correct but slightly different tone."},
+    {"index": 2, "overall_score": 2, "target_language_correct": true, "reason": "Fluent but adds unsupported content."},
+    {"index": 3, "overall_score": 1, "target_language_correct": false, "reason": "Copies the source text."},
+    {"index": 4, "overall_score": 3, "target_language_correct": true, "reason": "Adequate but wording is less natural."},
+    {"index": 5, "overall_score": 2, "target_language_correct": true, "reason": "Too short and omits customer address."},
+    {"index": 6, "overall_score": 1, "target_language_correct": false, "reason": "Wrong target language."},
+    {"index": 7, "overall_score": 1, "target_language_correct": false, "reason": "Empty translation."}
+  ]
+}
+```
+
+分数进入 reward 前会做归一化：
+
+```text
+raw_score = 1, 2, 3, 4
+llm_score = (raw_score - 1) / 3
+
+1 -> 0.0000
+2 -> 0.3333
+3 -> 0.6667
+4 -> 1.0000
+```
+
+训练时一般是一组候选一起发给外部大模型。比如 rollout.n=8 时，通常就是同一个 prompt 的 8 条候选译文一起评分。
+
+
+
+
+
+评估同一机器翻译任务的多条候选译文。
+源语言：越南语
+目标语言：中文（简体）
+源文本：
+chân thành cảm ơn quí khách!
+
+针对该源文本的示例：
+正面示例 / 正确参考译文：
+真诚感谢您，尊敬的顾客！
+请将此作为衡量充分性、术语和目标语言风格的高质量参考。
+
+负面示例 / 已知差译文：
+非常感谢您一直以来对我们产品的信任和支持！如果您有任何疑问或需要进一步的帮助，请随时联系我们。
+请将此作为低质量的对比示例。与之相似的候选译文应获得低分。
+
+候选译文以 JSON 格式提供：
+[
+{
+"index": 0,
+"candidate_translation": "真诚感谢您，尊敬的顾客！"
+},
+{
+"index": 1,
+"candidate_translation": "非常感谢您，亲爱的顾客！"
+},
+{
+"index": 2,
+"candidate_translation": "我们衷心感谢您（我们的尊贵客户）一直以来对我们产品的信任和支持！如果您有任何疑问或需要进一步的帮助，请随时联系我们。再次感谢您的惠顾！"
+},
+{
+"index": 3,
+"candidate_translation": "chân thành cảm ơn quí khách!"
+},
+{
+"index": 4,
+"candidate_translation": "诚挚感谢贵客！"
+},
+{
+"index": 5,
+"candidate_translation": "谢谢"
+},
+{
+"index": 6,
+"candidate_translation": "Sincerely thank you, dear customer!"
+},
+{
+"index": 7,
+"candidate_translation": ""
+}
+]
+
+硬性规则（在应用评分细则之前，对每条候选译文独立判断）：
+
+如果候选译文主要不是用目标语言书写的，则 overall_score 设为 1。
+
+如果源语言和目标语言不同，而候选译文直接复制了源文本，则 overall_score 设为 1。
+
+如果候选译文为空、大部分未翻译，或生成了不相关的内容（幻觉），则 overall_score 设为 1。
+
+不要仅因为候选译文在错误语言中流畅就给予高分。
+
+硬性规则之后的评分细则：
+4 = 优秀翻译：意思准确、流畅、目标语言正确，没有重要遗漏或添加。
+3 = 可用翻译：大部分正确，有少量流畅度或措辞问题。
+2 = 有缺陷的翻译：可以理解，但存在重要的语义、遗漏/添加、流畅度或术语错误。
+1 = 差翻译：目标语言错误、未翻译、空内容、幻觉或意思大部分错误。
+
+仅返回 JSON，不要使用 markdown。所需模式：
+{"scores": [{"index": 0, "overall_score": 1|2|3|4, "target_language_correct": true|false, "reason": "简短原因"}]}
+scores 数组必须为每个候选索引恰好包含一项。
+
+以上即为您所需的中文翻译。如果还有其他需要，请告诉我。
+
+
+
+这个是我的输入
+{
+  "model": "compass-max",
+  "max_completion_tokens": 256,
+  "temperature": 0.0,
+  "messages": [
+    {
+      "role": "system",
+      "content": "You are a strict but fair multilingual translation evaluator. You only output valid JSON."
+    },
+    {
+      "role": "user",
+      "content": "Evaluate multiple candidate translations for the same machine translation task.\nSource language: Vietnamese\nTarget language: Chinese (Simplified)\nSource text:\n```chân thành cảm ơn quí khách!```\n\nExamples for this source text:\nPositive example / correct reference translation:\n```真诚感谢您，尊敬的顾客！```\nUse this as a high-quality reference for adequacy, terminology, and target-language style.\n\nNegative example / known bad translation:\n```非常感谢您一直以来对我们产品的信任和支持！如果您有任何疑问或需要进一步的帮助，请随时联系我们。```\nUse this as a low-quality contrastive example. Similar candidates should receive a low score.\n\nCandidate translations are provided as JSON:\n[\n  {\n    \"index\": 0,\n    \"candidate_translation\": \"真诚感谢您，尊敬的顾客！\"\n  },\n  {\n    \"index\": 1,\n    \"candidate_translation\": \"非常感谢您，亲爱的顾客！\"\n  },\n  {\n    \"index\": 2,\n    \"candidate_translation\": \"我们衷心感谢您（我们的尊贵客户）一直以来对我们产品的信任和支持！如果您有任何疑问或需要进一步的帮助，请随时联系我们。再次感谢您的惠顾！\"\n  },\n  {\n    \"index\": 3,\n    \"candidate_translation\": \"chân thành cảm ơn quí khách!\"\n  },\n  {\n    \"index\": 4,\n    \"candidate_translation\": \"诚挚感谢贵客！\"\n  },\n  {\n    \"index\": 5,\n    \"candidate_translation\": \"谢谢\"\n  },\n  {\n    \"index\": 6,\n    \"candidate_translation\": \"Sincerely thank you, dear customer!\"\n  },\n  {\n    \"index\": 7,\n    \"candidate_translation\": \"\"\n  }\n]\n\nHard rules, apply independently to each candidate before the scoring rubric:\n- If a candidate is mainly not written in the target language, set overall_score to 1.\n- If a candidate copies the source text when source and target languages are different, set overall_score to 1.\n- If a candidate is empty, mostly untranslated, or hallucinated unrelated content, set overall_score to 1.\n- Do not give a high score only because the candidate is fluent in the wrong language.\n\nScoring rubric after hard rules:\n4 = excellent translation: accurate meaning, fluent, correct target language, no important omissions/additions.\n3 = usable translation: mostly correct, minor fluency or wording issues.\n2 = flawed translation: understandable but has important semantic, omission/addition, fluency, or terminology errors.\n1 = bad translation: wrong target language, untranslated, empty, hallucinated, or meaning is mostly wrong.\n\nReturn JSON only, no markdown. Required schema:\n{\"scores\": [{\"index\": 0, \"overall_score\": 1|2|3|4, \"target_language_correct\": true|false, \"reason\": \"short reason\"}]}\nThe scores array must contain exactly one item for every candidate index."
+    }
+  ]
+}
+
+你简单调用一下gemini-flash-2.5;统计一下输入和输出分别是多少token;估算一下，如果我这样的数据要调用3w次，需要花费多少美元；
+
+
+
+
+
+/home/work/mahaibo_data/git_project/verl/verl/verl/utils/reward_score/mt_bpo_llm_reward.py
+我想要你在prompt，多加一条规则
+如果翻译译文的机械感越少，越像是人说的话，越流畅，在保证译文的语义和原文一致的前提下，则可以适度加分；
