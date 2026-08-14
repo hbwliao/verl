@@ -29,7 +29,7 @@ safetensors==0.7.0
 sentencepiece==0.2.1
 tensordict==0.10.0
 tensorboard
-tokenizers==0.22.2
+tokenizers==0.23.1
 torchdata==0.11.0
 transformers==4.56.1
 uvloop==0.22.1
