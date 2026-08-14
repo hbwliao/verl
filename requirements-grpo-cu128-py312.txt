@@ -31,7 +31,7 @@ tensordict==0.10.0
 tensorboard
 tokenizers==0.22.2
 torchdata==0.11.0
-transformers==4.56.1
+transformers==5.15.0
 uvloop==0.22.1
 vllm==0.11.0
 wandb==0.25.1
