@@ -1,0 +1,17 @@
+/home/work/llm_model/wujiahui/models/gemmax_2b_sft/full/bpo/bpo_score_pt_id_en_uat_data_v1
+实验报告：/home/work/llm_model/wujiahui/codes/bpo/score/cs_pt_id_en/benchmark/cs_pt_id_en_new_model_benchmark_report_2026-06-07.md
+语言的写法，只支持这四个语向
+if mode == 'pt_en':
+    src_lang="Brazilian Portuguese"
+    tgt_lang="English"
+elif mode == 'en_pt':
+    src_lang="English"
+    tgt_lang="Brazilian Portuguese"
+elif mode == 'pt_id':
+    src_lang="Brazilian Portuguese"
+    tgt_lang="Indonesian"
+elif mode == 'id_pt':
+    src_lang="Indonesian"
+    tgt_lang="Brazilian Portuguese"
+
+

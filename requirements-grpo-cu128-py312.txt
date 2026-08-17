@@ -1,0 +1,37 @@
+# Pinned runtime dependencies for this repository's Ray + vLLM GRPO launchers.
+# PyTorch and FlashAttention are installed separately because they require the
+# CUDA 12.8 PyTorch wheel index and the repository-local binary wheel.
+accelerate==1.13.0
+aiohttp==3.13.3
+codetiming
+cupy-cuda12x==14.0.1
+datasets==4.7.0
+flashinfer-python==0.3.1
+hydra-core==1.3.2
+liger-kernel==0.7.0
+modelscope==1.35.0
+nltk==3.9.3
+nvidia-nccl-cu12==2.27.3
+# CuPy 14 requires NumPy >=2.0.  Install the repository itself with
+# `pip install -e . --no-deps` so its stale numpy<2 metadata does not override
+# this known-good GRPO runtime combination.
+numpy==2.2.0
+omegaconf==2.3.0
+pandas==3.0.1
+peft==0.18.1
+pyarrow==23.0.1
+pybind11
+pylatexenc
+ray==2.54.0
+requests==2.32.5
+sacrebleu==2.6.0
+safetensors==0.7.0
+sentencepiece==0.2.1
+tensordict==0.10.0
+tensorboard
+tokenizers==0.22.2
+torchdata==0.11.0
+transformers==4.56.1
+uvloop==0.22.1
+vllm==0.11.0
+wandb==0.25.1
