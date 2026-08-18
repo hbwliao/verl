@@ -25,6 +25,7 @@ length_reward = 1
 lange_detect_reward = 1
 llm_reward = 0
 type_reward = 0
+rag_llm_reward = 0
 must_gt_reward = 1
 dvao_reward = 1
 
@@ -274,6 +275,7 @@ def compute_score(
     language_weight=0.25,
     llm_weight=0.25,
     type_weight=0.25,
+    rag_llm_weight=0.25,
     **kwargs,
 ):
     """Compute normalized reward components.
@@ -290,6 +292,7 @@ def compute_score(
     language_enabled = _component_enabled(kwargs.get("language_reward", lange_detect_reward), "LANGE_DETECT_REWARD")
     llm_enabled = _component_enabled(kwargs.get("llm_reward", llm_reward), "LLM_REWARD")
     type_enabled = _component_enabled(kwargs.get("type_reward", type_reward), "TYPE_REWARD")
+    rag_llm_enabled = _component_enabled(kwargs.get("rag_llm_reward", rag_llm_reward), "RAG_LLM_REWARD")
     must_gt_enabled = _component_enabled(kwargs.get("must_gt_reward", must_gt_reward), "MUST_GT_REWARD")
     dvao_enabled = _component_enabled(kwargs.get("dvao_reward", dvao_reward), "DVAO_REWARD")
     extra_info = dict(extra_info or {})
@@ -314,6 +317,7 @@ def compute_score(
     active_language_weight = _safe_float(language_weight, 0.25) if language_enabled else 0.0
     active_llm_weight = _safe_float(llm_weight, 0.25) if llm_enabled else 0.0
     active_type_weight = _safe_float(type_weight, 0.25) if type_enabled else 0.0
+    active_rag_llm_weight = _safe_float(rag_llm_weight, 0.25) if rag_llm_enabled else 0.0
     active_xcomet_norm_gamma = _safe_float(kwargs.get("xcomet_norm_gamma", 2.0), 2.0)
     active_length_norm_gamma = _safe_float(kwargs.get("length_norm_gamma", 2.0), 2.0)
     repetition_penalty_enabled = _switch_enabled(kwargs.get("length_repetition_penalty", True))
@@ -419,6 +423,29 @@ def compute_score(
                 }
             )
 
+    if rag_llm_enabled:
+        result.update(
+            {
+                "rag_llm_score": 0.0,
+                "rag_llm_available": 0.0,
+                "rag_llm_unavailable": 1.0,
+                "rag_llm_error": "pending_group_level_rag_llm_reward",
+                "rag_llm_finish_reason": "",
+                "rag_llm_model": str(
+                    kwargs.get("rag_llm_model")
+                    or kwargs.get("llm_model")
+                    or _LLM_MODULE.DEFAULT_COMPASS_MODEL
+                ),
+                "rag_llm_cache_hit": 0.0,
+                "rag_llm_available_dims": 0.0,
+                "rag_llm_total_dims": float(len(getattr(_LLM_MODULE, "DEFAULT_RAG_LLM_DIMENSIONS", ()))),
+            }
+        )
+        for dim in getattr(_LLM_MODULE, "DEFAULT_RAG_LLM_DIMENSIONS", ()):
+            result[f"rag_llm_{dim}_score"] = 0.0
+            result[f"rag_llm_{dim}_available"] = 0.0
+            result[f"rag_llm_{dim}_raw"] = -1.0
+
     result["spbleu_score"] = result.get("bleu_score", -1.0) if use_spbleu_component else -1.0
     result["spbleu_available"] = result.get("bleu_available", 0.0) if use_spbleu_component else 0.0
     result["spbleu_tokenizer"] = result.get("bleu_tokenizer", "")
@@ -443,6 +470,9 @@ def compute_score(
         result["type_available"] = 0.0
         result["type_unavailable"] = 0.0
         result["type_reward_bonus"] = 0.0
+    if not rag_llm_enabled:
+        result["rag_llm_available"] = 0.0
+        result["rag_llm_unavailable"] = 0.0
     if not must_gt_enabled:
         result["must_gt_input_matched"] = 0.0
         result["must_gt_reference_matched"] = 0.0
@@ -457,6 +487,7 @@ def compute_score(
     language_available = language_enabled and _available(result, "language_available")
     llm_available = llm_enabled and _available(result, "llm_available")
     type_available = type_enabled and _available(result, "type_available")
+    rag_llm_available = rag_llm_enabled and _available(result, "rag_llm_available")
 
     bleu_norm = _clip01(result.get("bleu_score", 0.0)) if bleu_available else 0.0
     spbleu_norm = _clip01(result.get("spbleu_score", 0.0)) if spbleu_available else 0.0
@@ -516,6 +547,7 @@ def compute_score(
     language_norm = _normalize_linear(result.get("language_score", -2.0), -2.0, 1.0) if language_available else 0.0
     llm_norm = _clip01(result.get("llm_score", 0.0)) if llm_available else 0.0
     type_norm = _clip01(result.get("type_score", 0.0)) if type_available else 0.0
+    rag_llm_norm = _clip01(result.get("rag_llm_score", 0.0)) if rag_llm_available else 0.0
 
     fallback_score, fallback_active_weight = _weighted_available_score(
         (
@@ -527,6 +559,7 @@ def compute_score(
             (language_norm, language_available, active_language_weight),
             (llm_norm, llm_available, active_llm_weight),
             (type_norm, type_available, active_type_weight),
+            (rag_llm_norm, rag_llm_available, active_rag_llm_weight),
         )
     )
 
@@ -546,6 +579,7 @@ def compute_score(
             "reward_switch_language": 1.0 if language_enabled else 0.0,
             "reward_switch_llm": 1.0 if llm_enabled else 0.0,
             "reward_switch_type": 1.0 if type_enabled else 0.0,
+            "reward_switch_rag_llm": 1.0 if rag_llm_enabled else 0.0,
             "reward_switch_must_gt": 1.0 if must_gt_enabled else 0.0,
             "reward_switch_dvao": 1.0 if dvao_enabled else 0.0,
             "dvao_score": float(fallback_score),
@@ -571,6 +605,8 @@ def compute_score(
             "dvao_llm_available": 1.0 if llm_available else 0.0,
             "dvao_type_score": float(type_norm),
             "dvao_type_available": 1.0 if type_available else 0.0,
+            "dvao_rag_llm_score": float(rag_llm_norm),
+            "dvao_rag_llm_available": 1.0 if rag_llm_available else 0.0,
             "dvao_static_bleu_weight": float(active_bleu_weight),
             "dvao_static_spbleu_weight": float(active_spbleu_weight),
             "dvao_static_commet_weight": float(active_commet_weight),
@@ -579,6 +615,7 @@ def compute_score(
             "dvao_static_language_weight": float(active_language_weight),
             "dvao_static_llm_weight": float(active_llm_weight),
             "dvao_static_type_weight": float(active_type_weight),
+            "dvao_static_rag_llm_weight": float(active_rag_llm_weight),
             "xcomet_raw_score": float(xcomet_result.get("commet_raw_score", -1.0)) if xcomet_result else -1.0,
             "xcomet_score": float(xcomet_result.get("commet_score", -1.0)) if xcomet_result else -1.0,
             "xcomet_score_mode": str(xcomet_result.get("commet_score_mode", "")) if xcomet_result else "",

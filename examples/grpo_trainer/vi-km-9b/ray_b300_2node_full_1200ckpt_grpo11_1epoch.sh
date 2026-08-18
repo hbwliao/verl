@@ -20,6 +20,7 @@ REWARD_PATH="${REWARD_PATH:-${VERL_ROOT}/verl/utils/reward_score/mt_bpo_br_id_co
 REWARD_NAME="${REWARD_NAME:-compute_score}"
 MUST_GT_INPUT_PATH="${MUST_GT_INPUT_PATH:-${VERL_ROOT}/examples/grpo_trainer/vi-km-9b/vi_km_must_gt.txt}"
 OUTPUT_DIR="${OUTPUT_DIR:-/home/work/audio_sg16_data1/MT/haibo/GRPO/output/1200-ckpt/grpo1.1/verl_full_b300_2node_bs128_tok14336_1epoch}"
+ROLLOUT_DATA_DIR="${ROLLOUT_DATA_DIR:-}"
 
 TRAIN_NNODES="${TRAIN_NNODES:-2}"
 TRAIN_GPUS_PER_NODE="${TRAIN_GPUS_PER_NODE:-1}"
@@ -57,6 +58,7 @@ TOTAL_EPOCHS="${TOTAL_EPOCHS:-1}"
 EXPERIMENT_NAME="${EXPERIMENT_NAME:-full_1200ckpt_grpo11_b300_2node_bs128_tok14336_1epoch}"
 
 SAVE_FREQ="${SAVE_FREQ:-70}"
+MAX_ACTOR_CKPT_TO_KEEP="${MAX_ACTOR_CKPT_TO_KEEP:-2}"
 TEST_FREQ="${TEST_FREQ:--1}"
 REWARD_NUM_WORKERS="${REWARD_NUM_WORKERS:-12}"
 
@@ -85,6 +87,22 @@ TYPE_BASE_URL="${TYPE_BASE_URL:-${COMPASS_BASE_URL:-https://compass.llm.shopee.i
 TYPE_API_KEY="${TYPE_API_KEY:-${COMPASS_API_KEY:-}}"
 TYPE_RATE_LIMIT_PER_MINUTE="${TYPE_RATE_LIMIT_PER_MINUTE:-900}"
 TYPE_MAX_TOKENS="${TYPE_MAX_TOKENS:-512}"
+RAG_LLM_REWARD_ENABLED="${RAG_LLM_REWARD_ENABLED:-False}"
+RAG_LLM_WEIGHT="${RAG_LLM_WEIGHT:-0.25}"
+RAG_LLM_MODEL="${RAG_LLM_MODEL:-${COMPASS_MODEL:-compass-max}}"
+RAG_LLM_BASE_URL="${RAG_LLM_BASE_URL:-${COMPASS_BASE_URL:-https://compass.llm.shopee.io/compass-api/v1}}"
+RAG_LLM_API_KEY="${RAG_LLM_API_KEY:-${COMPASS_API_KEY:-}}"
+RAG_LLM_MAX_WORKERS="${RAG_LLM_MAX_WORKERS:-8}"
+RAG_LLM_DIMENSION_MAX_WORKERS="${RAG_LLM_DIMENSION_MAX_WORKERS:-6}"
+RAG_LLM_RATE_LIMIT_PER_MINUTE="${RAG_LLM_RATE_LIMIT_PER_MINUTE:-900}"
+RAG_LLM_TIMEOUT="${RAG_LLM_TIMEOUT:-45}"
+RAG_LLM_MAX_RETRIES="${RAG_LLM_MAX_RETRIES:-1}"
+RAG_LLM_MAX_TOKENS="${RAG_LLM_MAX_TOKENS:-2048}"
+RAG_LLM_MAX_EXAMPLES="${RAG_LLM_MAX_EXAMPLES:-6}"
+RAG_LLM_DIMENSIONS="${RAG_LLM_DIMENSIONS:-example_pattern_adherence,terminology_consistency,no_over_copying,sentence_function_preservation,example_grounded_adequacy,example_aware_pairwise_preference}"
+RAG_LLM_DIMENSION_WEIGHTS="${RAG_LLM_DIMENSION_WEIGHTS:-example_pattern_adherence:1,terminology_consistency:1,no_over_copying:1,sentence_function_preservation:1,example_grounded_adequacy:1,example_aware_pairwise_preference:1}"
+GT_INJECTION_FORCE_MUST_GT_INPUT="${GT_INJECTION_FORCE_MUST_GT_INPUT:-True}"
+GT_INJECTION_DUPLICATE_RESPONSE="${GT_INJECTION_DUPLICATE_RESPONSE:-True}"
 
 export PYTHONPATH="${VERL_ROOT}${PYTHONPATH:+:${PYTHONPATH}}"
 export TOKENIZERS_PARALLELISM="${TOKENIZERS_PARALLELISM:-false}"
@@ -98,15 +116,19 @@ export HYDRA_FULL_ERROR="${HYDRA_FULL_ERROR:-1}"
 
 export VERL_ROOT VERL_PYTHON MODEL_PATH GRPO_DATA_DIR REWARD_PATH REWARD_NAME MUST_GT_INPUT_PATH OUTPUT_DIR
 export TRAIN_NNODES TRAIN_GPUS_PER_NODE TRAIN_BATCH_SIZE PPO_MINI_BATCH_SIZE PPO_MICRO_BATCH_SIZE_PER_GPU VAL_MAX_SAMPLES
+export ROLLOUT_DATA_DIR
 export PPO_MAX_TOKEN_LEN_PER_GPU REF_LOG_PROB_MAX_TOKEN_LEN_PER_GPU ROLLOUT_LOG_PROB_MICRO_BATCH_SIZE_PER_GPU
 export MAX_PROMPT_LENGTH MAX_RESPONSE_LENGTH ROLLOUT_N ROLLOUT_GPU_MEMORY_UTILIZATION
 export ROLLOUT_MAX_NUM_BATCHED_TOKENS ROLLOUT_MAX_NUM_SEQS ROLLOUT_AGENT_NUM_WORKERS ROLLOUT_ENFORCE_EAGER FREE_CACHE_ENGINE
-export GRADIENT_CHECKPOINTING ATTN_IMPLEMENTATION ACTOR_LR TOTAL_EPOCHS EXPERIMENT_NAME SAVE_FREQ TEST_FREQ
+export GRADIENT_CHECKPOINTING ATTN_IMPLEMENTATION ACTOR_LR TOTAL_EPOCHS EXPERIMENT_NAME SAVE_FREQ MAX_ACTOR_CKPT_TO_KEEP TEST_FREQ
 export REWARD_NUM_WORKERS RM_URL XCOMET_URL XCOMET_BATCH_SIZE XCOMET_BATCH_WAIT_MS XCOMET_BATCH_QUEUE_SIZE
 export LANGUAGE_DETECT_URL BLEU_REWARD_ENABLED SPBLEU_REWARD_ENABLED FORCE_SPBLEU XCOMET_REWARD_ENABLED LENGTH_REWARD_ENABLED
 export LANGUAGE_REWARD_ENABLED LLM_REWARD_ENABLED MUST_GT_REWARD_ENABLED DVAO_REWARD_ENABLED
 export TYPE_REWARD_ENABLED TYPE_WEIGHT TYPE_LABELS TYPE_REWARD_BONUS TYPE_MAX_WORKERS TYPE_MODEL TYPE_BASE_URL TYPE_API_KEY
 export TYPE_RATE_LIMIT_PER_MINUTE TYPE_MAX_TOKENS
+export RAG_LLM_REWARD_ENABLED RAG_LLM_WEIGHT RAG_LLM_MODEL RAG_LLM_BASE_URL RAG_LLM_API_KEY RAG_LLM_MAX_WORKERS
+export RAG_LLM_DIMENSION_MAX_WORKERS RAG_LLM_RATE_LIMIT_PER_MINUTE RAG_LLM_TIMEOUT RAG_LLM_MAX_RETRIES RAG_LLM_MAX_TOKENS RAG_LLM_MAX_EXAMPLES
+export RAG_LLM_DIMENSIONS RAG_LLM_DIMENSION_WEIGHTS GT_INJECTION_FORCE_MUST_GT_INPUT GT_INJECTION_DUPLICATE_RESPONSE
 
 log() {
   echo "$(date '+%F %T') [verl-full-1200ckpt-grpo1.1] $*"
@@ -129,6 +151,9 @@ run_training() {
   require_path "${MUST_GT_INPUT_PATH}"
 
   mkdir -p "${OUTPUT_DIR}"
+  if [[ -n "${ROLLOUT_DATA_DIR}" ]]; then
+    mkdir -p "${ROLLOUT_DATA_DIR}"
+  fi
   cd "${VERL_ROOT}"
 
   exec "${VERL_PYTHON}" -m verl.trainer.main_ppo \
@@ -183,6 +208,7 @@ run_training() {
     trainer.critic_warmup=0 \
     trainer.resume_mode=disable \
     trainer.default_local_dir="${OUTPUT_DIR}" \
+    trainer.rollout_data_dir="${ROLLOUT_DATA_DIR}" \
     'trainer.logger=["console"]' \
     trainer.project_name=verl_grpo_vi_km \
     trainer.experiment_name="${EXPERIMENT_NAME}" \
@@ -208,7 +234,7 @@ run_training() {
     +reward.custom_reward_function.reward_kwargs.must_gt_input_path="${MUST_GT_INPUT_PATH}" \
     +reward.custom_reward_function.reward_kwargs.type_reward="${TYPE_REWARD_ENABLED}" \
     +reward.custom_reward_function.reward_kwargs.type_weight="${TYPE_WEIGHT}" \
-    "+reward.custom_reward_function.reward_kwargs.type_labels='${TYPE_LABELS}'" \
+    "+reward.custom_reward_function.reward_kwargs.type_labels=\"${TYPE_LABELS}\"" \
     +reward.custom_reward_function.reward_kwargs.type_reward_bonus="${TYPE_REWARD_BONUS}" \
     +reward.custom_reward_function.reward_kwargs.type_max_workers="${TYPE_MAX_WORKERS}" \
     +reward.custom_reward_function.reward_kwargs.type_model="${TYPE_MODEL}" \
@@ -216,11 +242,27 @@ run_training() {
     +reward.custom_reward_function.reward_kwargs.type_api_key="${TYPE_API_KEY}" \
     +reward.custom_reward_function.reward_kwargs.type_rate_limit_per_minute="${TYPE_RATE_LIMIT_PER_MINUTE}" \
     +reward.custom_reward_function.reward_kwargs.type_max_tokens="${TYPE_MAX_TOKENS}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_reward="${RAG_LLM_REWARD_ENABLED}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_weight="${RAG_LLM_WEIGHT}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_model="${RAG_LLM_MODEL}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_base_url="${RAG_LLM_BASE_URL}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_api_key="${RAG_LLM_API_KEY}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_max_workers="${RAG_LLM_MAX_WORKERS}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_dimension_max_workers="${RAG_LLM_DIMENSION_MAX_WORKERS}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_rate_limit_per_minute="${RAG_LLM_RATE_LIMIT_PER_MINUTE}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_timeout="${RAG_LLM_TIMEOUT}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_max_retries="${RAG_LLM_MAX_RETRIES}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_max_tokens="${RAG_LLM_MAX_TOKENS}" \
+    +reward.custom_reward_function.reward_kwargs.rag_llm_max_examples="${RAG_LLM_MAX_EXAMPLES}" \
+    "+reward.custom_reward_function.reward_kwargs.rag_llm_dimensions=\"${RAG_LLM_DIMENSIONS}\"" \
+    "+reward.custom_reward_function.reward_kwargs.rag_llm_dimension_weights=\"${RAG_LLM_DIMENSION_WEIGHTS}\"" \
+    +gt_injection.force_must_gt_input="${GT_INJECTION_FORCE_MUST_GT_INPUT}" \
+    +gt_injection.duplicate_response="${GT_INJECTION_DUPLICATE_RESPONSE}" \
     trainer.nnodes="${TRAIN_NNODES}" \
     trainer.n_gpus_per_node="${TRAIN_GPUS_PER_NODE}" \
     trainer.save_freq="${SAVE_FREQ}" \
     trainer.test_freq="${TEST_FREQ}" \
-    trainer.max_actor_ckpt_to_keep=2 \
+    trainer.max_actor_ckpt_to_keep="${MAX_ACTOR_CKPT_TO_KEEP}" \
     trainer.total_epochs="${TOTAL_EPOCHS}"
 }
 
@@ -243,20 +285,24 @@ import os
 
 keys = [
     "VERL_ROOT", "VERL_PYTHON", "MODEL_PATH", "GRPO_DATA_DIR", "REWARD_PATH",
-    "REWARD_NAME", "MUST_GT_INPUT_PATH", "OUTPUT_DIR", "TRAIN_NNODES",
+    "REWARD_NAME", "MUST_GT_INPUT_PATH", "OUTPUT_DIR", "ROLLOUT_DATA_DIR", "TRAIN_NNODES",
     "TRAIN_GPUS_PER_NODE", "TRAIN_BATCH_SIZE", "PPO_MINI_BATCH_SIZE", "VAL_MAX_SAMPLES",
     "PPO_MICRO_BATCH_SIZE_PER_GPU", "PPO_MAX_TOKEN_LEN_PER_GPU",
     "REF_LOG_PROB_MAX_TOKEN_LEN_PER_GPU", "ROLLOUT_LOG_PROB_MICRO_BATCH_SIZE_PER_GPU",
     "MAX_PROMPT_LENGTH", "MAX_RESPONSE_LENGTH", "ROLLOUT_N",
     "ROLLOUT_GPU_MEMORY_UTILIZATION", "ROLLOUT_MAX_NUM_BATCHED_TOKENS",
     "ROLLOUT_MAX_NUM_SEQS", "ROLLOUT_AGENT_NUM_WORKERS", "ROLLOUT_ENFORCE_EAGER", "FREE_CACHE_ENGINE",
-    "GRADIENT_CHECKPOINTING", "ATTN_IMPLEMENTATION", "ACTOR_LR", "TOTAL_EPOCHS", "EXPERIMENT_NAME", "SAVE_FREQ", "TEST_FREQ",
+    "GRADIENT_CHECKPOINTING", "ATTN_IMPLEMENTATION", "ACTOR_LR", "TOTAL_EPOCHS", "EXPERIMENT_NAME", "SAVE_FREQ", "MAX_ACTOR_CKPT_TO_KEEP", "TEST_FREQ",
     "REWARD_NUM_WORKERS", "RM_URL", "XCOMET_URL", "XCOMET_BATCH_SIZE", "XCOMET_BATCH_WAIT_MS",
     "XCOMET_BATCH_QUEUE_SIZE", "LANGUAGE_DETECT_URL", "BLEU_REWARD_ENABLED", "SPBLEU_REWARD_ENABLED",
     "FORCE_SPBLEU", "XCOMET_REWARD_ENABLED", "LENGTH_REWARD_ENABLED", "LANGUAGE_REWARD_ENABLED",
     "LLM_REWARD_ENABLED", "MUST_GT_REWARD_ENABLED", "DVAO_REWARD_ENABLED",
     "TYPE_REWARD_ENABLED", "TYPE_WEIGHT", "TYPE_LABELS", "TYPE_REWARD_BONUS", "TYPE_MAX_WORKERS",
     "TYPE_MODEL", "TYPE_BASE_URL", "TYPE_API_KEY", "TYPE_RATE_LIMIT_PER_MINUTE", "TYPE_MAX_TOKENS",
+    "RAG_LLM_REWARD_ENABLED", "RAG_LLM_WEIGHT", "RAG_LLM_MODEL", "RAG_LLM_BASE_URL", "RAG_LLM_API_KEY",
+    "RAG_LLM_MAX_WORKERS", "RAG_LLM_DIMENSION_MAX_WORKERS", "RAG_LLM_RATE_LIMIT_PER_MINUTE", "RAG_LLM_TIMEOUT", "RAG_LLM_MAX_RETRIES",
+    "RAG_LLM_MAX_TOKENS", "RAG_LLM_MAX_EXAMPLES", "RAG_LLM_DIMENSIONS", "RAG_LLM_DIMENSION_WEIGHTS",
+    "GT_INJECTION_FORCE_MUST_GT_INPUT", "GT_INJECTION_DUPLICATE_RESPONSE",
     "PYTHONPATH", "TOKENIZERS_PARALLELISM", "TORCH_NCCL_AVOID_RECORD_STREAMS", "TORCH_NCCL_ASYNC_ERROR_HANDLING",
     "CUDA_DEVICE_MAX_CONNECTIONS", "NCCL_ASYNC_ERROR_HANDLING", "NCCL_DEBUG",
     "TRITON_PTXAS_PATH", "HYDRA_FULL_ERROR",
@@ -272,6 +318,7 @@ PY
 log "submitting Ray job to ${RAY_ADDRESS}"
 log "resources=${TRAIN_NNODES}x${TRAIN_GPUS_PER_NODE}GPU model=${MODEL_PATH} data=${GRPO_DATA_DIR} output=${OUTPUT_DIR}"
 log "batch: train=${TRAIN_BATCH_SIZE} ppo_mini=${PPO_MINI_BATCH_SIZE} ppo_micro_per_gpu=${PPO_MICRO_BATCH_SIZE_PER_GPU} rollout_logprob_micro_per_gpu=${ROLLOUT_LOG_PROB_MICRO_BATCH_SIZE_PER_GPU} rollout_n=${ROLLOUT_N} epochs=${TOTAL_EPOCHS}"
+log "save: save_freq=${SAVE_FREQ} max_actor_ckpt_to_keep=${MAX_ACTOR_CKPT_TO_KEEP} rollout_data_dir=${ROLLOUT_DATA_DIR:-<disabled>}"
 "${RAY_CLI}" job submit \
   --address="${RAY_ADDRESS}" \
   --runtime-env-json="${RUNTIME_ENV_JSON}" \

@@ -499,6 +499,19 @@ class RayPPOTrainer:
         os.makedirs(dump_path, exist_ok=True)
         filename = os.path.join(dump_path, f"{self.global_steps}.jsonl")
 
+        def _json_safe(value):
+            if isinstance(value, np.generic):
+                return value.item()
+            if isinstance(value, np.ndarray):
+                return value.tolist()
+            if isinstance(value, torch.Tensor):
+                return value.detach().cpu().tolist()
+            if isinstance(value, dict):
+                return {str(k): _json_safe(v) for k, v in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [_json_safe(v) for v in value]
+            return value
+
         n = len(inputs)
         base_data = {
             "input": inputs,
@@ -514,7 +527,7 @@ class RayPPOTrainer:
 
         lines = []
         for i in range(n):
-            entry = {k: v[i] for k, v in base_data.items()}
+            entry = {k: _json_safe(v[i]) for k, v in base_data.items()}
             lines.append(json.dumps(entry, ensure_ascii=False))
 
         with open(filename, "w") as f:
@@ -598,6 +611,17 @@ class RayPPOTrainer:
         """When all n rollout responses in a GRPO group are identical,
         replace the last one with the tokenized ground_truth to provide
         a contrastive learning signal for GRPO training."""
+        force_must_gt_input = OmegaConf.select(
+            self.config, "gt_injection.force_must_gt_input", default=True
+        )
+        force_must_gt_input = str(force_must_gt_input).strip().lower() in {"1", "true", "yes", "y", "on"}
+        duplicate_injection_enabled = OmegaConf.select(
+            self.config, "gt_injection.duplicate_response", default=True
+        )
+        duplicate_injection_enabled = str(duplicate_injection_enabled).strip().lower() in {"1", "true", "yes", "y", "on"}
+        if not force_must_gt_input and not duplicate_injection_enabled:
+            return batch
+
         n = self.config.actor_rollout_ref.rollout.n
         if n <= 1:
             return batch
@@ -624,14 +648,14 @@ class RayPPOTrainer:
             group_responses = batch.batch["responses"][start_idx:end_idx]
             extra_info = batch.non_tensor_batch.get("extra_info", None)
             must_gt_input = False
-            if extra_info is not None and start_idx < len(extra_info):
+            if force_must_gt_input and extra_info is not None and start_idx < len(extra_info):
                 must_gt_input = _is_must_gt_extra_info(extra_info[start_idx])
 
             all_same = all(
                 torch.equal(group_responses[0], group_responses[i])
                 for i in range(1, n)
             )
-            if not all_same and not must_gt_input:
+            if (not duplicate_injection_enabled or not all_same) and not must_gt_input:
                 continue
 
             reward_model_info = batch.non_tensor_batch.get("reward_model", None)
@@ -1242,6 +1266,300 @@ class RayPPOTrainer:
 
         return reward_extra_infos_dict
 
+    def _fill_group_rag_llm_reward_scores(self, batch, reward_extra_infos_dict):
+        """Call RAG-aware LLM judges once per GRPO group and fill per-candidate scores."""
+        rag_switch = reward_extra_infos_dict.get("reward_switch_rag_llm")
+        uids = batch.non_tensor_batch.get("uid", None)
+        if rag_switch is None or uids is None:
+            return reward_extra_infos_dict
+
+        def _is_enabled(value):
+            if isinstance(value, str):
+                return value.strip().lower() in {"1", "1.0", "true", "yes"}
+            try:
+                return float(value) > 0.5
+            except (TypeError, ValueError):
+                return bool(value)
+
+        rag_enabled_mask = np.array([_is_enabled(value) for value in np.asarray(rag_switch)], dtype=bool)
+        num_samples = len(uids)
+        if len(rag_enabled_mask) != num_samples or not rag_enabled_mask.any():
+            return reward_extra_infos_dict
+
+        try:
+            reward_fn_cfg = self.config.reward.get("custom_reward_function") or {}
+            reward_path = reward_fn_cfg.get("path")
+            reward_kwargs_cfg = reward_fn_cfg.get("reward_kwargs", {}) or {}
+            reward_kwargs = OmegaConf.to_container(reward_kwargs_cfg, resolve=True)
+            if not isinstance(reward_kwargs, dict):
+                reward_kwargs = {}
+        except Exception:
+            reward_path = None
+            reward_kwargs = {}
+
+        try:
+            llm_module = _load_llm_reward_module(reward_path)
+        except Exception as exc:
+            error = f"load RAG LLM reward module failed: {exc}"
+            reward_extra_infos_dict["rag_llm_error"] = np.array([error] * num_samples, dtype=object)
+            reward_extra_infos_dict["rag_llm_available"] = np.zeros(num_samples, dtype=np.float32)
+            reward_extra_infos_dict["rag_llm_unavailable"] = np.ones(num_samples, dtype=np.float32)
+            reward_extra_infos_dict["dvao_rag_llm_available"] = np.zeros(num_samples, dtype=np.float32)
+            return reward_extra_infos_dict
+
+        if not hasattr(llm_module, "compute_rag_llm_reward_batch"):
+            error = "LLM reward module does not provide compute_rag_llm_reward_batch"
+            reward_extra_infos_dict["rag_llm_error"] = np.array([error] * num_samples, dtype=object)
+            reward_extra_infos_dict["rag_llm_available"] = np.zeros(num_samples, dtype=np.float32)
+            reward_extra_infos_dict["rag_llm_unavailable"] = np.ones(num_samples, dtype=np.float32)
+            reward_extra_infos_dict["dvao_rag_llm_available"] = np.zeros(num_samples, dtype=np.float32)
+            return reward_extra_infos_dict
+
+        dimensions = tuple(getattr(llm_module, "DEFAULT_RAG_LLM_DIMENSIONS", ()))
+        response_token_ids = batch.batch["responses"].detach().cpu().tolist()
+        candidate_texts_all = self.tokenizer.batch_decode(response_token_ids, skip_special_tokens=True)
+        extra_infos = batch.non_tensor_batch.get("extra_info", np.array([{}] * num_samples, dtype=object))
+
+        rag_scores = np.zeros(num_samples, dtype=np.float32)
+        rag_available = np.zeros(num_samples, dtype=np.float32)
+        rag_unavailable = np.ones(num_samples, dtype=np.float32)
+        rag_errors = np.array([""] * num_samples, dtype=object)
+        rag_finish_reasons = np.array([""] * num_samples, dtype=object)
+        rag_models = np.array([""] * num_samples, dtype=object)
+        rag_cache_hits = np.zeros(num_samples, dtype=np.float32)
+        rag_available_dims = np.zeros(num_samples, dtype=np.float32)
+        rag_total_dims = np.zeros(num_samples, dtype=np.float32)
+        dim_scores = {dim: np.zeros(num_samples, dtype=np.float32) for dim in dimensions}
+        dim_available = {dim: np.zeros(num_samples, dtype=np.float32) for dim in dimensions}
+        dim_raw = {dim: np.full(num_samples, -1.0, dtype=np.float32) for dim in dimensions}
+
+        group_to_indices = defaultdict(list)
+        for idx, uid in enumerate(uids):
+            group_to_indices[str(uid)].append(idx)
+
+        def _extra_value(extra_info, key, default=""):
+            if isinstance(extra_info, dict):
+                value = extra_info.get(key, default)
+                return "" if value is None else str(value)
+            return default
+
+        def _raw_extra_value(extra_info, key, default=None):
+            if isinstance(extra_info, dict):
+                return extra_info.get(key, default)
+            return default
+
+        def _safe_int(value, default):
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return int(default)
+
+        def _safe_float(value, default):
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return float(default)
+
+        is_validation = bool(batch.meta_info.get("validate", False))
+        group_items = []
+        for uid, indices in group_to_indices.items():
+            first_idx = indices[0]
+            if not rag_enabled_mask[first_idx]:
+                continue
+            group_items.append((uid, indices))
+
+        if is_validation and group_items:
+            sample_ratio = _safe_float(
+                reward_kwargs.get("rag_llm_validation_sample_ratio", reward_kwargs.get("llm_validation_sample_ratio", 0.3)),
+                0.3,
+            )
+            sample_ratio = min(1.0, max(0.0, sample_ratio))
+            configured_limit = _safe_int(
+                reward_kwargs.get("rag_llm_validation_max_samples", reward_kwargs.get("llm_validation_max_samples", 3000)),
+                3000,
+            )
+            if not hasattr(self, "_rag_llm_validation_remaining"):
+                self._rag_llm_validation_remaining = max(0, configured_limit)
+            remaining = max(0, int(self._rag_llm_validation_remaining))
+            target_samples = min(
+                remaining,
+                max(0, int(np.ceil(sum(len(indices) for _, indices in group_items) * sample_ratio))),
+            )
+            if target_samples <= 0:
+                group_items = []
+            else:
+                rng = np.random.RandomState(int(getattr(self, "global_steps", 0)) + 3141)
+                order = rng.permutation(len(group_items)).tolist()
+                sampled_items = []
+                sampled_samples = 0
+                for item_idx in order:
+                    uid, indices = group_items[item_idx]
+                    if sampled_samples + len(indices) > target_samples and sampled_items:
+                        continue
+                    sampled_items.append((uid, indices))
+                    sampled_samples += len(indices)
+                    if sampled_samples >= target_samples:
+                        break
+                group_items = sampled_items
+                self._rag_llm_validation_remaining = max(0, remaining - sampled_samples)
+                skipped = num_samples - sampled_samples
+                print(
+                    "[RAG-LLM-Reward][Validation] sample external judge calls: "
+                    f"selected_samples={sampled_samples}, skipped_samples={skipped}, "
+                    f"remaining_budget={self._rag_llm_validation_remaining}, "
+                    f"sample_ratio={sample_ratio}, max_samples={configured_limit}"
+                )
+
+        def _empty_group_results(indices, error):
+            model = str(reward_kwargs.get("rag_llm_model") or reward_kwargs.get("llm_model", ""))
+            total_dims = float(len(dimensions))
+            return [
+                {
+                    "rag_llm_score": 0.0,
+                    "rag_llm_available": 0.0,
+                    "rag_llm_unavailable": 1.0,
+                    "rag_llm_error": str(error),
+                    "rag_llm_finish_reason": "",
+                    "rag_llm_model": model,
+                    "rag_llm_cache_hit": 0.0,
+                    "rag_llm_available_dims": 0.0,
+                    "rag_llm_total_dims": total_dims,
+                }
+                for _ in indices
+            ]
+
+        def _call_group(indices):
+            first_idx = indices[0]
+            first_extra = extra_infos[first_idx] if first_idx < len(extra_infos) else {}
+            src_text = _extra_value(first_extra, "src_text")
+            src_lang = (
+                _extra_value(first_extra, "src_lang")
+                or _extra_value(first_extra, "source_lang_type")
+                or _extra_value(first_extra, "lang_type")
+            )
+            tgt_lang = _extra_value(first_extra, "tgt_lang")
+            examples = _raw_extra_value(first_extra, "examples", None)
+            candidate_texts = [candidate_texts_all[idx] for idx in indices]
+
+            try:
+                return llm_module.compute_rag_llm_reward_batch(
+                    src_text=src_text,
+                    src_lang=src_lang,
+                    tgt_lang=tgt_lang,
+                    examples=examples,
+                    candidate_texts=candidate_texts,
+                    api_key=reward_kwargs.get("rag_llm_api_key", reward_kwargs.get("llm_api_key")),
+                    base_url=reward_kwargs.get("rag_llm_base_url", reward_kwargs.get("llm_base_url")),
+                    model=reward_kwargs.get("rag_llm_model", reward_kwargs.get("llm_model")),
+                    timeout=reward_kwargs.get("rag_llm_timeout", reward_kwargs.get("llm_timeout", llm_module.DEFAULT_LLM_TIMEOUT)),
+                    max_retries=reward_kwargs.get(
+                        "rag_llm_max_retries",
+                        reward_kwargs.get("llm_max_retries", llm_module.DEFAULT_LLM_MAX_RETRIES),
+                    ),
+                    retry_sleep=reward_kwargs.get(
+                        "rag_llm_retry_sleep",
+                        reward_kwargs.get("llm_retry_sleep", llm_module.DEFAULT_LLM_RETRY_SLEEP),
+                    ),
+                    retry_backoff=reward_kwargs.get(
+                        "rag_llm_retry_backoff",
+                        reward_kwargs.get("llm_retry_backoff", llm_module.DEFAULT_LLM_RETRY_BACKOFF),
+                    ),
+                    max_tokens=reward_kwargs.get("rag_llm_max_tokens", reward_kwargs.get("llm_max_tokens", llm_module.DEFAULT_LLM_MAX_TOKENS)),
+                    temperature=reward_kwargs.get(
+                        "rag_llm_temperature",
+                        reward_kwargs.get("llm_temperature", llm_module.DEFAULT_LLM_TEMPERATURE),
+                    ),
+                    rate_limit_per_minute=reward_kwargs.get(
+                        "rag_llm_rate_limit_per_minute",
+                        reward_kwargs.get("llm_rate_limit_per_minute", llm_module.DEFAULT_LLM_RATE_LIMIT_PER_MINUTE),
+                    ),
+                    cache_size=reward_kwargs.get(
+                        "rag_llm_cache_size",
+                        reward_kwargs.get("llm_cache_size", llm_module.DEFAULT_LLM_CACHE_SIZE),
+                    ),
+                    dimensions=reward_kwargs.get("rag_llm_dimensions"),
+                    dimension_weights=reward_kwargs.get("rag_llm_dimension_weights"),
+                    max_examples=reward_kwargs.get("rag_llm_max_examples", 8),
+                    dimension_max_workers=reward_kwargs.get("rag_llm_dimension_max_workers", len(dimensions)),
+                )
+            except Exception as exc:
+                return _empty_group_results(indices, exc)
+
+        def _store_group_results(indices, group_results):
+            if len(group_results) != len(indices):
+                group_results = _empty_group_results(
+                    indices,
+                    f"RAG LLM reward result length mismatch: expected={len(indices)}, got={len(group_results)}",
+                )
+
+            for sample_idx, result in zip(indices, group_results, strict=True):
+                rag_scores[sample_idx] = float(result.get("rag_llm_score", 0.0))
+                rag_available[sample_idx] = float(result.get("rag_llm_available", 0.0))
+                rag_unavailable[sample_idx] = float(result.get("rag_llm_unavailable", 1.0))
+                rag_errors[sample_idx] = str(result.get("rag_llm_error", ""))
+                rag_finish_reasons[sample_idx] = str(result.get("rag_llm_finish_reason", ""))
+                rag_models[sample_idx] = str(result.get("rag_llm_model", ""))
+                rag_cache_hits[sample_idx] = float(result.get("rag_llm_cache_hit", 0.0) or 0.0)
+                rag_available_dims[sample_idx] = float(result.get("rag_llm_available_dims", 0.0) or 0.0)
+                rag_total_dims[sample_idx] = float(result.get("rag_llm_total_dims", len(dimensions)) or 0.0)
+                for dim in dimensions:
+                    dim_scores[dim][sample_idx] = float(result.get(f"rag_llm_{dim}_score", 0.0))
+                    dim_available[dim][sample_idx] = float(result.get(f"rag_llm_{dim}_available", 0.0))
+                    dim_raw[dim][sample_idx] = float(result.get(f"rag_llm_{dim}_raw", -1.0))
+
+        max_workers_key = "rag_llm_validation_max_workers" if is_validation else "rag_llm_max_workers"
+        max_workers = max(
+            1,
+            _safe_int(
+                reward_kwargs.get(
+                    max_workers_key,
+                    reward_kwargs.get("rag_llm_max_workers", reward_kwargs.get("llm_max_workers", 8)),
+                ),
+                1,
+            ),
+        )
+        if group_items:
+            print(
+                "[RAG-LLM-Reward] external judge group calls: "
+                f"groups={len(group_items)}, samples={sum(len(indices) for _, indices in group_items)}, "
+                f"dimensions={len(dimensions)}, llm_calls={len(group_items) * len(dimensions)}, "
+                f"max_workers={max_workers}, validate={is_validation}"
+            )
+        if len(group_items) <= 1 or max_workers <= 1:
+            for _, indices in group_items:
+                _store_group_results(indices, _call_group(indices))
+        else:
+            with ThreadPoolExecutor(max_workers=min(max_workers, len(group_items))) as executor:
+                future_to_indices = {
+                    executor.submit(_call_group, indices): indices
+                    for _, indices in group_items
+                }
+                for future in as_completed(future_to_indices):
+                    indices = future_to_indices[future]
+                    try:
+                        group_results = future.result()
+                    except Exception as exc:
+                        group_results = _empty_group_results(indices, exc)
+                    _store_group_results(indices, group_results)
+
+        reward_extra_infos_dict["rag_llm_score"] = rag_scores
+        reward_extra_infos_dict["rag_llm_available"] = rag_available
+        reward_extra_infos_dict["rag_llm_unavailable"] = rag_unavailable
+        reward_extra_infos_dict["rag_llm_error"] = rag_errors
+        reward_extra_infos_dict["rag_llm_finish_reason"] = rag_finish_reasons
+        reward_extra_infos_dict["rag_llm_model"] = rag_models
+        reward_extra_infos_dict["rag_llm_cache_hit"] = rag_cache_hits
+        reward_extra_infos_dict["rag_llm_available_dims"] = rag_available_dims
+        reward_extra_infos_dict["rag_llm_total_dims"] = rag_total_dims
+        for dim in dimensions:
+            reward_extra_infos_dict[f"rag_llm_{dim}_score"] = dim_scores[dim]
+            reward_extra_infos_dict[f"rag_llm_{dim}_available"] = dim_available[dim]
+            reward_extra_infos_dict[f"rag_llm_{dim}_raw"] = dim_raw[dim]
+        reward_extra_infos_dict["dvao_rag_llm_score"] = rag_scores
+        reward_extra_infos_dict["dvao_rag_llm_available"] = rag_available
+
+        return reward_extra_infos_dict
+
     def _adjust_dvao_reward_scores(self, batch, reward_tensor, reward_extra_infos_dict):
         """Recompute final reward with lightweight DVAO group-variance weights.
 
@@ -1277,6 +1595,7 @@ class RayPPOTrainer:
 
         reward_extra_infos_dict = self._fill_group_llm_reward_scores(batch, reward_extra_infos_dict)
         reward_extra_infos_dict = self._fill_group_type_reward_scores(batch, reward_extra_infos_dict)
+        reward_extra_infos_dict = self._fill_group_rag_llm_reward_scores(batch, reward_extra_infos_dict)
 
         component_specs = [
             ("bleu", "dvao_bleu_score", "dvao_bleu_available", "dvao_static_bleu_weight"),
@@ -1295,6 +1614,8 @@ class RayPPOTrainer:
             component_specs.append(("llm", "dvao_llm_score", "dvao_llm_available", "dvao_static_llm_weight"))
         if "dvao_type_score" in reward_extra_infos_dict:
             component_specs.append(("type", "dvao_type_score", "dvao_type_available", "dvao_static_type_weight"))
+        if "dvao_rag_llm_score" in reward_extra_infos_dict:
+            component_specs.append(("rag_llm", "dvao_rag_llm_score", "dvao_rag_llm_available", "dvao_static_rag_llm_weight"))
 
         component_names = [spec[0] for spec in component_specs]
         component_keys = [spec[1] for spec in component_specs]
@@ -1324,6 +1645,7 @@ class RayPPOTrainer:
             "language": 0.10,
             "llm": None,
             "type": 0.15,
+            "rag_llm": None,
         }
 
         def _parse_weight_cap(component_name):
@@ -1706,6 +2028,7 @@ class RayPPOTrainer:
         length_available = _flag_sum("length_available")
         llm_available = _flag_sum("llm_available")
         type_available = _flag_sum("type_available")
+        rag_llm_available = _flag_sum("rag_llm_available")
         language_skipped = 0
         language_skipped_reason = _arr("language_skipped_reason")
         if language_skipped_reason is not None:
@@ -1722,6 +2045,7 @@ class RayPPOTrainer:
             f"language={language_available}/{num_samples}",
             f"llm={llm_available}/{num_samples}",
             f"type={type_available}/{num_samples}",
+            f"rag_llm={rag_llm_available}/{num_samples}",
             f"language_skipped={language_skipped}",
             f"length={length_available}/{num_samples}",
             f"spbleu={spbleu_triggered}/{num_samples}",
@@ -1736,6 +2060,13 @@ class RayPPOTrainer:
             f"language_mean={_fmt_optional(_mean_available('language_score', 'language_available'))}",
             f"llm_mean={_fmt_optional(_mean_available('llm_score', 'llm_available'))}",
             f"type_mean={_fmt_optional(_mean_available('type_score', 'type_available'))}",
+            f"rag_llm_mean={_fmt_optional(_mean_available('rag_llm_score', 'rag_llm_available'))}",
+            f"rag_pattern={_fmt_optional(_mean_available('rag_llm_example_pattern_adherence_score', 'rag_llm_example_pattern_adherence_available'))}",
+            f"rag_term={_fmt_optional(_mean_available('rag_llm_terminology_consistency_score', 'rag_llm_terminology_consistency_available'))}",
+            f"rag_no_copy={_fmt_optional(_mean_available('rag_llm_no_over_copying_score', 'rag_llm_no_over_copying_available'))}",
+            f"rag_sent_fn={_fmt_optional(_mean_available('rag_llm_sentence_function_preservation_score', 'rag_llm_sentence_function_preservation_available'))}",
+            f"rag_adequacy={_fmt_optional(_mean_available('rag_llm_example_grounded_adequacy_score', 'rag_llm_example_grounded_adequacy_available'))}",
+            f"rag_pairwise={_fmt_optional(_mean_available('rag_llm_example_aware_pairwise_preference_score', 'rag_llm_example_aware_pairwise_preference_available'))}",
             f"type_bonus={_fmt_optional(_mean_available('type_reward_bonus_applied', 'type_available'))}",
             f"length_mean={_fmt_optional(_mean_available('length_score', 'length_available'))}",
         ]
@@ -1748,6 +2079,7 @@ class RayPPOTrainer:
                     f"dvao_language_w={_fmt_optional(_mean_available('dvao_language_weight', 'dvao_reward_enabled'))}",
                     f"dvao_llm_w={_fmt_optional(_mean_available('dvao_llm_weight', 'dvao_reward_enabled'))}",
                     f"dvao_type_w={_fmt_optional(_mean_available('dvao_type_weight', 'dvao_reward_enabled'))}",
+                    f"dvao_rag_llm_w={_fmt_optional(_mean_available('dvao_rag_llm_weight', 'dvao_reward_enabled'))}",
                 ]
             )
 

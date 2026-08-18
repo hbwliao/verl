@@ -16,10 +16,10 @@ import time
 import urllib.error
 import urllib.request
 from collections import OrderedDict, deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 
-# DEFAULT_COMPASS_API_KEY = "6bec6cd2351b974ab88d9b927324596005f6a751028b5398b5c34709306a80d6"
-DEFAULT_COMPASS_API_KEY = "TVBJRF9NVDpvR0J0SlhXV25iOW9H"
+DEFAULT_COMPASS_API_KEY = ""
 DEFAULT_COMPASS_BASE_URL = "https://compass.llm.shopee.io/compass-api/v1"
 DEFAULT_COMPASS_MODEL = "compass-max"
 
@@ -37,6 +37,22 @@ DEFAULT_LLM_MIN_SCORE = 1.0
 DEFAULT_LLM_MAX_SCORE = 5.0
 DEFAULT_TYPE_REWARD_BONUS = 3.0
 DEFAULT_TYPE_LABELS = ("餐饮", "其他")
+DEFAULT_RAG_LLM_DIMENSIONS = (
+    "example_pattern_adherence",
+    "terminology_consistency",
+    "no_over_copying",
+    "sentence_function_preservation",
+    "example_grounded_adequacy",
+    "example_aware_pairwise_preference",
+)
+DEFAULT_RAG_LLM_WEIGHTS = {
+    "example_pattern_adherence": 1.0,
+    "terminology_consistency": 1.0,
+    "no_over_copying": 1.0,
+    "sentence_function_preservation": 1.0,
+    "example_grounded_adequacy": 1.0,
+    "example_aware_pairwise_preference": 1.0,
+}
 
 _RATE_LIMIT_LOCK = threading.Lock()
 _REQUEST_TIMESTAMPS = deque()
@@ -99,6 +115,76 @@ def _truncate_text(value, max_chars=500):
     if len(text) <= max_chars:
         return text
     return text[:max_chars] + "...(truncated)"
+
+
+def _coerce_examples(examples, max_examples=8, max_chars_per_field=500):
+    """Normalize retrieved MT examples from extra_info into compact dicts."""
+    if examples is None:
+        return []
+    if isinstance(examples, str):
+        text = _normalize_text(examples)
+        if not text:
+            return []
+        try:
+            examples = json.loads(text)
+        except Exception:
+            return [{"source": _truncate_text(text, max_chars_per_field), "translation": ""}]
+    if isinstance(examples, dict):
+        if "examples" in examples:
+            return _coerce_examples(examples.get("examples"), max_examples=max_examples, max_chars_per_field=max_chars_per_field)
+        examples = [examples]
+    if not isinstance(examples, (list, tuple)):
+        return [{"source": _truncate_text(examples, max_chars_per_field), "translation": ""}]
+
+    normalized = []
+    for item in examples:
+        if len(normalized) >= int(max_examples):
+            break
+        if isinstance(item, dict):
+            source = (
+                item.get("source")
+                or item.get("src")
+                or item.get("src_text")
+                or item.get("source_text")
+                or item.get("input")
+                or item.get("query")
+                or ""
+            )
+            translation = (
+                item.get("translation")
+                or item.get("tgt")
+                or item.get("tgt_text")
+                or item.get("target")
+                or item.get("target_text")
+                or item.get("output")
+                or item.get("value")
+                or ""
+            )
+            if not translation and len(item) == 1:
+                key, value = next(iter(item.items()))
+                source = source or key
+                translation = value
+        elif isinstance(item, (list, tuple)) and len(item) >= 2:
+            source, translation = item[0], item[1]
+        else:
+            source, translation = item, ""
+        source = _truncate_text(source, max_chars_per_field)
+        translation = _truncate_text(translation, max_chars_per_field)
+        if source or translation:
+            normalized.append({"source": source, "translation": translation})
+    return normalized
+
+
+def _format_examples_block(examples, max_examples=8):
+    normalized = _coerce_examples(examples, max_examples=max_examples)
+    if not normalized:
+        return "No retrieved examples are available."
+    lines = []
+    for idx, item in enumerate(normalized, start=1):
+        lines.append(f"Example {idx}:")
+        lines.append(f"Source: {item.get('source', '')}")
+        lines.append(f"Translation: {item.get('translation', '')}")
+    return "\n".join(lines)
 
 
 def _get_extra(extra_info, key, default=""):
@@ -788,6 +874,424 @@ def _call_compass_type_batch_with_retries(
             time.sleep(max(0.0, sleep_seconds))
 
     return None, "", "", last_error
+
+
+_RAG_LLM_DIMENSION_PROMPTS = {
+    "example_pattern_adherence": (
+        "Evaluate whether each candidate translation follows the reusable translation patterns from the retrieved examples. "
+        "Focus on shared spans, phrase-level translation habits, sentence structure, and expression style that appear both in the source text and examples. "
+        "High score means the candidate appropriately inherits these example patterns while still translating the current source."
+    ),
+    "terminology_consistency": (
+        "Evaluate whether each candidate uses terminology consistently with the retrieved examples. "
+        "If the examples show how domain terms, entities, product/service words, or recurring source expressions are translated, candidates should reuse the same terminology when the current source contains the same or equivalent terms. "
+        "Do not penalize a candidate for not using an example term when the current source does not contain the corresponding meaning."
+    ),
+    "no_over_copying": (
+        "Evaluate whether each candidate avoids over-copying the retrieved example translations. "
+        "High score means it borrows useful patterns but does not copy an example translation verbatim or near-verbatim when that would omit or distort information from the current source. "
+        "Low score means it mostly copies an example translation, ignores current-source-specific content, or is templated in a harmful way."
+    ),
+    "sentence_function_preservation": (
+        "Evaluate whether each candidate preserves the sentence function of the current source while aligning with the examples. "
+        "Check whether a question remains a question, a request remains a request, a complaint remains a complaint, an instruction remains an instruction, and the tone/politeness are appropriate for the target language. "
+        "High score means the pragmatic function is preserved clearly."
+    ),
+    "example_grounded_adequacy": (
+        "Evaluate adequacy of each candidate with the current source, using the retrieved examples only as translation guidance. "
+        "High score means all important source meaning is covered, no important information is omitted, no unsupported detail is hallucinated, and example guidance is used only when relevant."
+    ),
+    "example_aware_pairwise_preference": (
+        "Compare all candidate translations against each other for this source and retrieved examples. "
+        "Assign higher scores to candidates that best use the examples, preserve source meaning, avoid harmful copying, and read naturally in the target language. "
+        "This is a group-relative preference score: the best candidates in this list should receive higher scores than weaker candidates."
+    ),
+}
+
+
+def _normalize_rag_dimensions(dimensions):
+    if dimensions is None:
+        return DEFAULT_RAG_LLM_DIMENSIONS
+    if isinstance(dimensions, str):
+        text = _normalize_text(dimensions)
+        if not text:
+            return DEFAULT_RAG_LLM_DIMENSIONS
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, (list, tuple)):
+                items = parsed
+            else:
+                items = re.split(r"[,，]", text)
+        except Exception:
+            items = re.split(r"[,，]", text)
+    else:
+        items = dimensions
+    dims = []
+    for item in items:
+        dim = _normalize_text(item)
+        if dim in _RAG_LLM_DIMENSION_PROMPTS and dim not in dims:
+            dims.append(dim)
+    return tuple(dims) if dims else DEFAULT_RAG_LLM_DIMENSIONS
+
+
+def _normalize_rag_weights(weights, dimensions):
+    if weights is None:
+        raw = {}
+    elif isinstance(weights, str):
+        text = _normalize_text(weights)
+        try:
+            raw = json.loads(text) if text else {}
+        except Exception:
+            raw = {}
+            for pair in re.split(r"[,，]", text):
+                if ":" in pair:
+                    key, value = pair.split(":", 1)
+                    raw[_normalize_text(key)] = value
+    elif isinstance(weights, dict):
+        raw = weights
+    else:
+        raw = {}
+    result = {}
+    for dim in dimensions:
+        result[dim] = max(0.0, _safe_float(raw.get(dim, DEFAULT_RAG_LLM_WEIGHTS.get(dim, 1.0)), 1.0))
+    if sum(result.values()) <= 0.0:
+        result = {dim: 1.0 for dim in dimensions}
+    return result
+
+
+def _build_rag_llm_batch_messages(
+    dimension,
+    src_text,
+    src_lang,
+    tgt_lang,
+    examples,
+    candidate_texts,
+    max_examples=8,
+):
+    examples_block = _format_examples_block(examples, max_examples=max_examples)
+    candidates_block = "\n".join(
+        f"[{idx}] {candidate}" for idx, candidate in enumerate(candidate_texts)
+    )
+    dimension_prompt = _RAG_LLM_DIMENSION_PROMPTS[dimension]
+    user_content = (
+        "You are judging machine translation candidates for a RAG/few-shot MT training reward.\n"
+        f"Dimension: {dimension}\n"
+        f"Dimension rubric: {dimension_prompt}\n\n"
+        f"Source language: {src_lang or 'unknown'}\n"
+        f"Target language: {tgt_lang or 'unknown'}\n\n"
+        "Current source text:\n"
+        f"```{src_text}```\n\n"
+        "Retrieved translation examples from the prompt / extra_info.examples:\n"
+        f"```{examples_block}```\n\n"
+        "Candidate translations to score:\n"
+        f"```{candidates_block}```\n\n"
+        "Scoring scale for this single dimension:\n"
+        "5 = excellent for this dimension.\n"
+        "4 = good, only minor issues.\n"
+        "3 = acceptable but clearly imperfect.\n"
+        "2 = weak, important issue exists.\n"
+        "1 = poor.\n"
+        "0 = unusable for this dimension, wrong language, empty, unrelated, or harmful copying when applicable.\n\n"
+        "Return JSON only, no markdown. Required schema:\n"
+        '{"scores":[{"index":0,"score":0-5},{"index":1,"score":0-5}],"reason":"brief"}\n'
+        "Return exactly one score object per candidate index. Do not add extra keys inside scores."
+    )
+    return [
+        {
+            "role": "system",
+            "content": (
+                "You are a strict MT reward judge. You only output valid JSON. "
+                "If uncertain, still return numeric scores for every candidate."
+            ),
+        },
+        {"role": "user", "content": user_content},
+    ]
+
+
+def parse_rag_llm_scores(answer_text, expected_len):
+    expected_len = int(expected_len)
+    if expected_len <= 0:
+        return []
+    text = _normalize_text(answer_text)
+    scores = [None] * expected_len
+
+    def _score_value(value):
+        try:
+            score = float(value)
+        except (TypeError, ValueError):
+            return None
+        if score < 0.0:
+            score = 0.0
+        if score > 5.0:
+            score = 5.0
+        return score
+
+    try:
+        data = json.loads(_extract_json_object(text))
+        raw_scores = data.get("scores", data.get("results", data)) if isinstance(data, dict) else data
+        if isinstance(raw_scores, list):
+            if all(not isinstance(item, dict) for item in raw_scores):
+                for idx, value in enumerate(raw_scores[:expected_len]):
+                    scores[idx] = _score_value(value)
+            else:
+                for fallback_idx, item in enumerate(raw_scores):
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        idx = int(item.get("index", fallback_idx))
+                    except (TypeError, ValueError):
+                        continue
+                    if idx < 0 or idx >= expected_len:
+                        continue
+                    value = item.get("score", item.get("overall_score", item.get("translation_score")))
+                    score = _score_value(value)
+                    if score is not None:
+                        scores[idx] = score
+        elif isinstance(raw_scores, dict):
+            for key, value in raw_scores.items():
+                match = re.search(r"\d+", str(key))
+                if not match:
+                    continue
+                idx = int(match.group(0))
+                if 0 <= idx < expected_len:
+                    score = _score_value(value)
+                    if score is not None:
+                        scores[idx] = score
+        if all(score is not None for score in scores):
+            return scores
+    except Exception:
+        pass
+
+    for idx_text, score_text in re.findall(
+        r'"?index"?\s*[:=]\s*(\d+).*?"?score"?\s*[:=]\s*([0-5](?:\.\d+)?)\b',
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    ):
+        idx = int(idx_text)
+        if 0 <= idx < expected_len:
+            scores[idx] = _score_value(score_text)
+
+    if not all(score is not None for score in scores):
+        simple_scores = [_score_value(value) for value in re.findall(r"\b[0-5](?:\.\d+)?\b", text)]
+        simple_scores = [score for score in simple_scores if score is not None]
+        if len(simple_scores) >= expected_len:
+            for idx in range(expected_len):
+                if scores[idx] is None:
+                    scores[idx] = simple_scores[idx]
+    return scores
+
+
+def _call_compass_rag_llm_batch_with_retries(
+    messages,
+    api_key,
+    base_url,
+    model,
+    expected_len,
+    timeout,
+    max_tokens,
+    temperature,
+    max_retries,
+    retry_sleep,
+    retry_backoff,
+    rate_limit_per_minute,
+):
+    last_error = ""
+    for attempt in range(max_retries + 1):
+        try:
+            answer_text, finish_reason = _call_compass_once(
+                messages=messages,
+                api_key=api_key,
+                base_url=base_url,
+                model=model,
+                timeout=timeout,
+                max_tokens=max_tokens,
+                temperature=temperature,
+                rate_limit_per_minute=rate_limit_per_minute,
+            )
+            raw_scores = parse_rag_llm_scores(answer_text, expected_len)
+            if len(raw_scores) == expected_len and all(score is not None for score in raw_scores):
+                return raw_scores, answer_text, finish_reason, ""
+            last_error = f"Cannot parse {expected_len} RAG LLM scores from answer: {_truncate_text(answer_text, 500)}"
+        except Exception as exc:
+            last_error = str(exc)
+
+        if attempt < max_retries:
+            sleep_seconds = retry_sleep * (retry_backoff ** attempt)
+            time.sleep(max(0.0, sleep_seconds))
+
+    return None, "", "", last_error
+
+
+def compute_rag_llm_reward_batch(
+    src_text,
+    tgt_lang,
+    candidate_texts,
+    examples=None,
+    src_lang="",
+    api_key=None,
+    base_url=None,
+    model=None,
+    timeout=DEFAULT_LLM_TIMEOUT,
+    max_retries=DEFAULT_LLM_MAX_RETRIES,
+    retry_sleep=DEFAULT_LLM_RETRY_SLEEP,
+    retry_backoff=DEFAULT_LLM_RETRY_BACKOFF,
+    max_tokens=DEFAULT_LLM_MAX_TOKENS,
+    temperature=DEFAULT_LLM_TEMPERATURE,
+    rate_limit_per_minute=DEFAULT_LLM_RATE_LIMIT_PER_MINUTE,
+    cache_size=DEFAULT_LLM_CACHE_SIZE,
+    dimensions=DEFAULT_RAG_LLM_DIMENSIONS,
+    dimension_weights=None,
+    max_examples=8,
+    dimension_max_workers=None,
+):
+    src_text = _normalize_text(src_text)
+    src_lang = _normalize_text(src_lang)
+    tgt_lang = _normalize_text(tgt_lang)
+    candidate_texts = [_normalize_text(candidate) for candidate in candidate_texts]
+    num_candidates = len(candidate_texts)
+    if num_candidates <= 0:
+        return []
+
+    api_key = api_key or os.environ.get("COMPASS_API_KEY") or DEFAULT_COMPASS_API_KEY
+    base_url = base_url or os.environ.get("COMPASS_BASE_URL") or DEFAULT_COMPASS_BASE_URL
+    model = model or os.environ.get("COMPASS_MODEL") or DEFAULT_COMPASS_MODEL
+    timeout = _safe_float(timeout, DEFAULT_LLM_TIMEOUT)
+    max_retries = _safe_int(max_retries, DEFAULT_LLM_MAX_RETRIES)
+    retry_sleep = _safe_float(retry_sleep, DEFAULT_LLM_RETRY_SLEEP)
+    retry_backoff = max(1.0, _safe_float(retry_backoff, DEFAULT_LLM_RETRY_BACKOFF))
+    max_tokens = _safe_int(max_tokens, DEFAULT_LLM_MAX_TOKENS)
+    temperature = _safe_float(temperature, DEFAULT_LLM_TEMPERATURE)
+    rate_limit_per_minute = _safe_int(rate_limit_per_minute, DEFAULT_LLM_RATE_LIMIT_PER_MINUTE)
+    cache_size = _safe_int(cache_size, DEFAULT_LLM_CACHE_SIZE)
+    max_examples = _safe_int(max_examples, 8)
+    dimensions = _normalize_rag_dimensions(dimensions)
+    dimension_weights = _normalize_rag_weights(dimension_weights, dimensions)
+    dimension_max_workers = _safe_int(dimension_max_workers, len(dimensions))
+    dimension_max_workers = max(1, min(len(dimensions), dimension_max_workers))
+    normalized_examples = _coerce_examples(examples, max_examples=max_examples)
+
+    def _empty_result(error="", finish_reason="", cache_hit=0.0):
+        result = {
+            "rag_llm_score": 0.0,
+            "rag_llm_available": 0.0,
+            "rag_llm_unavailable": 1.0,
+            "rag_llm_error": str(error),
+            "rag_llm_finish_reason": str(finish_reason),
+            "rag_llm_model": model,
+            "rag_llm_cache_hit": float(cache_hit),
+        }
+        for dim in DEFAULT_RAG_LLM_DIMENSIONS:
+            result[f"rag_llm_{dim}_score"] = 0.0
+            result[f"rag_llm_{dim}_available"] = 0.0
+            result[f"rag_llm_{dim}_raw"] = -1.0
+        return result
+
+    if not src_text:
+        return [_empty_result("missing src_text") for _ in candidate_texts]
+
+    cache_key = (
+        "rag_llm_batch",
+        model,
+        src_lang,
+        tgt_lang,
+        src_text,
+        tuple((item.get("source", ""), item.get("translation", "")) for item in normalized_examples),
+        tuple(candidate_texts),
+        tuple(dimensions),
+        tuple((dim, dimension_weights.get(dim, 0.0)) for dim in dimensions),
+    )
+    cached = _cache_get(cache_key)
+    if cached is not None:
+        cached_results = cached.get("results")
+        if isinstance(cached_results, list) and len(cached_results) == num_candidates:
+            return [dict(item, rag_llm_cache_hit=1.0) for item in cached_results]
+
+    def _call_dimension(dim):
+        messages = _build_rag_llm_batch_messages(
+            dimension=dim,
+            src_text=src_text,
+            src_lang=src_lang,
+            tgt_lang=tgt_lang,
+            examples=normalized_examples,
+            candidate_texts=candidate_texts,
+            max_examples=max_examples,
+        )
+        raw_scores, _, finish_reason, error = _call_compass_rag_llm_batch_with_retries(
+            messages=messages,
+            api_key=api_key,
+            base_url=base_url,
+            model=model,
+            expected_len=num_candidates,
+            timeout=timeout,
+            max_tokens=max_tokens,
+            temperature=temperature,
+            max_retries=max_retries,
+            retry_sleep=retry_sleep,
+            retry_backoff=retry_backoff,
+            rate_limit_per_minute=rate_limit_per_minute,
+        )
+        return dim, raw_scores, finish_reason, error
+
+    per_dim_scores = {}
+    per_dim_errors = {}
+    per_dim_finish = {}
+    if len(dimensions) <= 1 or dimension_max_workers <= 1:
+        for dim in dimensions:
+            dim, raw_scores, finish_reason, error = _call_dimension(dim)
+            per_dim_scores[dim] = raw_scores
+            per_dim_errors[dim] = error
+            per_dim_finish[dim] = finish_reason
+    else:
+        with ThreadPoolExecutor(max_workers=dimension_max_workers) as executor:
+            futures = {executor.submit(_call_dimension, dim): dim for dim in dimensions}
+            for future in as_completed(futures):
+                dim = futures[future]
+                try:
+                    dim, raw_scores, finish_reason, error = future.result()
+                except Exception as exc:
+                    raw_scores, finish_reason, error = None, "", str(exc)
+                per_dim_scores[dim] = raw_scores
+                per_dim_errors[dim] = error
+                per_dim_finish[dim] = finish_reason
+
+    results = []
+    for cand_idx in range(num_candidates):
+        weighted_sum = 0.0
+        weight_sum = 0.0
+        available_dims = 0
+        errors = []
+        finish_reasons = []
+        result = _empty_result()
+        for dim in dimensions:
+            raw_scores = per_dim_scores.get(dim)
+            raw_score = None
+            if isinstance(raw_scores, list) and cand_idx < len(raw_scores):
+                raw_score = raw_scores[cand_idx]
+            if raw_score is None:
+                errors.append(f"{dim}:{per_dim_errors.get(dim) or 'missing score'}")
+                continue
+            norm_score = _clip01(float(raw_score) / 5.0)
+            weight = dimension_weights.get(dim, 1.0)
+            weighted_sum += norm_score * weight
+            weight_sum += weight
+            available_dims += 1
+            result[f"rag_llm_{dim}_score"] = float(norm_score)
+            result[f"rag_llm_{dim}_available"] = 1.0
+            result[f"rag_llm_{dim}_raw"] = float(raw_score)
+            finish_reasons.append(f"{dim}:{per_dim_finish.get(dim, '')}")
+        if weight_sum > 0.0 and available_dims > 0:
+            result["rag_llm_score"] = float(weighted_sum / weight_sum)
+            result["rag_llm_available"] = 1.0
+            result["rag_llm_unavailable"] = 0.0
+        result["rag_llm_error"] = "; ".join(errors)
+        result["rag_llm_finish_reason"] = "; ".join(finish_reasons)
+        result["rag_llm_model"] = model
+        result["rag_llm_available_dims"] = float(available_dims)
+        result["rag_llm_total_dims"] = float(len(dimensions))
+        results.append(result)
+
+    _cache_set(cache_key, {"results": results}, cache_size)
+    return results
 
 
 def compute_llm_reward(
