@@ -115,6 +115,14 @@ DEFAULT_SHORT_TEXT_MAX_EXTRA_TOKENS = 1
 DEFAULT_SHORT_TEXT_LENGTH_PENALTY = -3.0
 DEFAULT_DISABLE_LANGUAGE_REWARD_FOR_SHORT_TEXT = True
 DEFAULT_ENABLE_NO_REFERENCE_LENGTH_REWARD = False
+DEFAULT_SOURCE_LENGTH_REWARD = False
+DEFAULT_SOURCE_LENGTH_TOKENIZER_PATH = os.environ.get("SOURCE_LENGTH_TOKENIZER_PATH", "")
+DEFAULT_SOURCE_LENGTH_GOOD_MIN_RATIO = 1.40
+DEFAULT_SOURCE_LENGTH_GOOD_MAX_RATIO = 6.00
+DEFAULT_SOURCE_LENGTH_SOFT_MIN_RATIO = 0.90
+DEFAULT_SOURCE_LENGTH_SOFT_MAX_RATIO = 8.00
+DEFAULT_SOURCE_LENGTH_HARD_MIN_RATIO = 0.50
+DEFAULT_SOURCE_LENGTH_HARD_MAX_RATIO = 10.00
 DEFAULT_COMMET_RAW_MIN = 0.0
 DEFAULT_COMMET_RAW_MID = 0.5
 DEFAULT_COMMET_RAW_MAX = 1.0
@@ -145,6 +153,8 @@ _MUST_GT_INPUT_CACHE = {}
 _MUST_GT_INPUT_CACHE_LOCK = threading.Lock()
 _SPBLEU_PROCESSOR_CACHE = {}
 _SPBLEU_PROCESSOR_CACHE_LOCK = threading.Lock()
+_SOURCE_LENGTH_TOKENIZER_CACHE = {}
+_SOURCE_LENGTH_TOKENIZER_CACHE_LOCK = threading.Lock()
 _SACREBLEU_SPBLEU_METRIC = None
 _SACREBLEU_SPBLEU_UNAVAILABLE = False
 
@@ -179,6 +189,53 @@ def _short_log_text(value, max_chars=160):
 
 def _normalize_lang(value):
     return " ".join(str(value or "").strip().lower().split())
+
+
+def _get_source_length_tokenizer(tokenizer_path):
+    tokenizer_path = _normalize_text(tokenizer_path or DEFAULT_SOURCE_LENGTH_TOKENIZER_PATH)
+    if not tokenizer_path:
+        return None
+
+    cache_key = os.path.abspath(os.path.expanduser(tokenizer_path))
+    with _SOURCE_LENGTH_TOKENIZER_CACHE_LOCK:
+        cached = _SOURCE_LENGTH_TOKENIZER_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+
+    try:
+        from transformers import AutoTokenizer
+
+        tokenizer = AutoTokenizer.from_pretrained(
+            tokenizer_path,
+            trust_remote_code=True,
+            local_files_only=True,
+            use_fast=True,
+        )
+    except Exception as exc:
+        if _reward_verbose_log():
+            print(
+                "[SourceLengthReward] tokenizer load failed; fallback to non-space char length. "
+                f"path={tokenizer_path} error={type(exc).__name__}: {exc}",
+                flush=True,
+            )
+        tokenizer = None
+
+    with _SOURCE_LENGTH_TOKENIZER_CACHE_LOCK:
+        _SOURCE_LENGTH_TOKENIZER_CACHE[cache_key] = tokenizer
+    return tokenizer
+
+
+def _model_token_length(text, tokenizer):
+    if tokenizer is None:
+        return None
+    text = _normalize_text(text)
+    if not text:
+        return 0
+    encoded = tokenizer(text, add_special_tokens=False)
+    input_ids = encoded.get("input_ids") if hasattr(encoded, "get") else None
+    if input_ids is None:
+        return None
+    return len(input_ids)
 
 
 def _load_must_gt_inputs(path):
@@ -737,6 +794,60 @@ def reference_length_reward(reference_text, candidate_text, target_lang):
     return reward, ref_len, cand_len, ratio, metric
 
 
+def source_length_reward_fn(
+    source_text,
+    candidate_text,
+    tokenizer_path=DEFAULT_SOURCE_LENGTH_TOKENIZER_PATH,
+    good_min_ratio=DEFAULT_SOURCE_LENGTH_GOOD_MIN_RATIO,
+    good_max_ratio=DEFAULT_SOURCE_LENGTH_GOOD_MAX_RATIO,
+    soft_min_ratio=DEFAULT_SOURCE_LENGTH_SOFT_MIN_RATIO,
+    soft_max_ratio=DEFAULT_SOURCE_LENGTH_SOFT_MAX_RATIO,
+    hard_min_ratio=DEFAULT_SOURCE_LENGTH_HARD_MIN_RATIO,
+    hard_max_ratio=DEFAULT_SOURCE_LENGTH_HARD_MAX_RATIO,
+):
+    """No-reference source/candidate length constraint for vi->km.
+
+    Prefer the training model tokenizer so Vietnamese source and Khmer output
+    are measured in the same unit used by rollout/training. If the tokenizer is
+    unavailable on a worker, fall back to non-space character counts rather
+    than failing reward computation.
+    """
+    tokenizer = _get_source_length_tokenizer(tokenizer_path)
+    src_token_len = _model_token_length(source_text, tokenizer)
+    tgt_token_len = _model_token_length(candidate_text, tokenizer)
+    if src_token_len is not None and tgt_token_len is not None:
+        src_len = src_token_len
+        tgt_len = tgt_token_len
+        metric = "model_token"
+    else:
+        src_len = sum(1 for char in _normalize_text(source_text) if not char.isspace())
+        tgt_len = sum(1 for char in _normalize_text(candidate_text) if not char.isspace())
+        metric = "source_char_fallback"
+
+    if src_len <= 0:
+        return None, src_len, tgt_len, None, metric
+    if tgt_len <= 0:
+        return -3.0, src_len, tgt_len, 0.0, metric
+
+    good_min = _safe_float(good_min_ratio, DEFAULT_SOURCE_LENGTH_GOOD_MIN_RATIO)
+    good_max = _safe_float(good_max_ratio, DEFAULT_SOURCE_LENGTH_GOOD_MAX_RATIO)
+    soft_min = _safe_float(soft_min_ratio, DEFAULT_SOURCE_LENGTH_SOFT_MIN_RATIO)
+    soft_max = _safe_float(soft_max_ratio, DEFAULT_SOURCE_LENGTH_SOFT_MAX_RATIO)
+    hard_min = _safe_float(hard_min_ratio, DEFAULT_SOURCE_LENGTH_HARD_MIN_RATIO)
+    hard_max = _safe_float(hard_max_ratio, DEFAULT_SOURCE_LENGTH_HARD_MAX_RATIO)
+
+    ratio = tgt_len / float(src_len)
+    if good_min <= ratio <= good_max:
+        reward = 1.0
+    elif soft_min <= ratio < good_min or good_max < ratio <= soft_max:
+        reward = 0.0
+    elif hard_min <= ratio < soft_min or soft_max < ratio <= hard_max:
+        reward = -1.0
+    else:
+        reward = -3.0
+    return reward, src_len, tgt_len, ratio, metric
+
+
 def _call_language_detection(
     language_detect_url,
     text,
@@ -981,6 +1092,14 @@ def compute_score(
     short_text_length_penalty=DEFAULT_SHORT_TEXT_LENGTH_PENALTY,
     disable_language_reward_for_short_text=DEFAULT_DISABLE_LANGUAGE_REWARD_FOR_SHORT_TEXT,
     enable_no_reference_length_reward=DEFAULT_ENABLE_NO_REFERENCE_LENGTH_REWARD,
+    source_length_reward=DEFAULT_SOURCE_LENGTH_REWARD,
+    source_length_tokenizer_path=DEFAULT_SOURCE_LENGTH_TOKENIZER_PATH,
+    source_length_good_min_ratio=DEFAULT_SOURCE_LENGTH_GOOD_MIN_RATIO,
+    source_length_good_max_ratio=DEFAULT_SOURCE_LENGTH_GOOD_MAX_RATIO,
+    source_length_soft_min_ratio=DEFAULT_SOURCE_LENGTH_SOFT_MIN_RATIO,
+    source_length_soft_max_ratio=DEFAULT_SOURCE_LENGTH_SOFT_MAX_RATIO,
+    source_length_hard_min_ratio=DEFAULT_SOURCE_LENGTH_HARD_MIN_RATIO,
+    source_length_hard_max_ratio=DEFAULT_SOURCE_LENGTH_HARD_MAX_RATIO,
     commet_raw_min=DEFAULT_COMMET_RAW_MIN,
     commet_raw_mid=DEFAULT_COMMET_RAW_MID,
     commet_raw_max=DEFAULT_COMMET_RAW_MAX,
@@ -1050,6 +1169,7 @@ def compute_score(
         enable_no_reference_length_reward,
         DEFAULT_ENABLE_NO_REFERENCE_LENGTH_REWARD,
     )
+    active_source_length_reward = _safe_bool(source_length_reward, DEFAULT_SOURCE_LENGTH_REWARD)
     active_commet_raw_min = _safe_float(commet_raw_min, DEFAULT_COMMET_RAW_MIN)
     active_commet_raw_mid = _safe_float(commet_raw_mid, DEFAULT_COMMET_RAW_MID)
     active_commet_raw_max = _safe_float(commet_raw_max, DEFAULT_COMMET_RAW_MAX)
@@ -1099,6 +1219,7 @@ def compute_score(
     length_reward_min = -3.0
     length_reward_max = 1.0
     short_text_length_penalty_applied = False
+    source_length_reward_applied = False
 
     if _normalize_text(ground_truth):
         (
@@ -1117,6 +1238,33 @@ def compute_score(
             length_compare_target = "reference"
             length_reward_min = -0.6
             length_reward_max = 0.0
+    elif active_source_length_reward:
+        (
+            source_len_score,
+            source_len_chars,
+            source_tgt_chars,
+            source_length_ratio,
+            source_length_metric,
+        ) = source_length_reward_fn(
+            src_text,
+            solution_str,
+            tokenizer_path=source_length_tokenizer_path,
+            good_min_ratio=source_length_good_min_ratio,
+            good_max_ratio=source_length_good_max_ratio,
+            soft_min_ratio=source_length_soft_min_ratio,
+            soft_max_ratio=source_length_soft_max_ratio,
+            hard_min_ratio=source_length_hard_min_ratio,
+            hard_max_ratio=source_length_hard_max_ratio,
+        )
+        if source_len_score is not None:
+            raw_len_score = source_len_score
+            len_score = source_len_score
+            src_len = source_len_chars
+            tgt_len = source_tgt_chars
+            length_ratio = source_length_ratio
+            length_metric = source_length_metric
+            length_compare_target = "source_model_token" if source_length_metric == "model_token" else "source_char"
+            source_length_reward_applied = True
     elif (
         active_enable_no_reference_length_reward
         and is_short_text
@@ -1336,6 +1484,15 @@ def compute_score(
         "short_text": 1.0 if is_short_text else 0.0,
         "no_reference_length_reward_enabled": 1.0 if active_enable_no_reference_length_reward else 0.0,
         "short_text_length_penalty_applied": 1.0 if short_text_length_penalty_applied else 0.0,
+        "source_length_reward_enabled": 1.0 if active_source_length_reward else 0.0,
+        "source_length_reward_applied": 1.0 if source_length_reward_applied else 0.0,
+        "source_length_tokenizer_path": str(source_length_tokenizer_path or DEFAULT_SOURCE_LENGTH_TOKENIZER_PATH),
+        "source_length_good_min_ratio": float(_safe_float(source_length_good_min_ratio, DEFAULT_SOURCE_LENGTH_GOOD_MIN_RATIO)),
+        "source_length_good_max_ratio": float(_safe_float(source_length_good_max_ratio, DEFAULT_SOURCE_LENGTH_GOOD_MAX_RATIO)),
+        "source_length_soft_min_ratio": float(_safe_float(source_length_soft_min_ratio, DEFAULT_SOURCE_LENGTH_SOFT_MIN_RATIO)),
+        "source_length_soft_max_ratio": float(_safe_float(source_length_soft_max_ratio, DEFAULT_SOURCE_LENGTH_SOFT_MAX_RATIO)),
+        "source_length_hard_min_ratio": float(_safe_float(source_length_hard_min_ratio, DEFAULT_SOURCE_LENGTH_HARD_MIN_RATIO)),
+        "source_length_hard_max_ratio": float(_safe_float(source_length_hard_max_ratio, DEFAULT_SOURCE_LENGTH_HARD_MAX_RATIO)),
         "language_score": float(language_score) if language_score is not None else -1.0,
         "language_available": 1.0 if language_score is not None else 0.0,
         "language_unavailable": 1.0
