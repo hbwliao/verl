@@ -27,7 +27,7 @@ requests==2.32.5
 sacrebleu==2.6.0
 safetensors==0.7.0
 sentencepiece==0.2.1
-tensordict==0.10.0
+tensordict==0.14.0
 tensorboard
 tokenizers==0.22.2
 torchdata==0.11.0
