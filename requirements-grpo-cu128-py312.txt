@@ -34,4 +34,4 @@ torchdata==0.11.0
 transformers==4.56.1
 uvloop==0.22.1
 vllm==0.11.0
-wandb==0.25.1
+wandb==0.28.2
