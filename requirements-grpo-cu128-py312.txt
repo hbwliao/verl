@@ -19,7 +19,7 @@ numpy==2.2.0
 omegaconf==2.3.0
 pandas==3.0.1
 peft==0.18.1
-pyarrow==23.0.1
+pyarrow==25.0.1
 pybind11
 pylatexenc
 ray==2.54.0
